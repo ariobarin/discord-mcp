@@ -27,6 +27,7 @@ COMMIT_SECONDS = 60  # batch writes; a crash loses at most this much of the cach
 IMAGE_SIDE = 1568  # longest side Claude looks at; Discord's CDN does the resizing
 INLINE_LIMIT = 4_000_000  # bytes of a non-image file to hand to the model directly
 
+logging.basicConfig(level=logging.INFO)  # stderr, so it never mixes with stdio protocol traffic
 store = Store(Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))) / "messages.db")
 readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="db-read")  # few: the disk is the bottleneck
 client = discord.Client()
@@ -237,7 +238,6 @@ async def attachment(channel_id: ChannelId, message_id: Annotated[str, Field(des
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)  # stderr, so it never mixes with stdio protocol traffic
     if HTTP:
         mcp.run(transport="http", host="0.0.0.0", port=8000, show_banner=False, uvicorn_config={"access_log": False})
     else:

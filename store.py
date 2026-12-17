@@ -5,6 +5,7 @@ to spare SD cards and other flash storage. Reads use read-only connections, one 
 slow query never stalls the event loop, and give up after `read_timeout` seconds.
 """
 
+import logging
 import sqlite3
 import threading
 import time
@@ -38,8 +39,37 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts (rowid, content, author, channel)
     VALUES (new.id, new.content, new.author, new.channel);
 END;
+
+-- One row per channel, kept current by a trigger, so listing channels never scans every message.
+CREATE TABLE IF NOT EXISTS channels (
+    channel_id   INTEGER PRIMARY KEY,
+    channel      TEXT NOT NULL,
+    guild        TEXT,
+    messages     INTEGER NOT NULL,
+    last_message TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS channels_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO channels (channel_id, channel, guild, messages, last_message)
+    VALUES (new.channel_id, new.channel, new.guild, 1, new.created_at)
+    ON CONFLICT (channel_id) DO UPDATE SET
+        messages = messages + 1,
+        channel = iif(excluded.last_message >= last_message, excluded.channel, channel),
+        guild = iif(excluded.last_message >= last_message, excluded.guild, guild),
+        last_message = max(last_message, excluded.last_message);
+END;
 """
 
+# Fills `channels` for caches made before it existed: counts come from an index, names from each
+# channel's newest message. Rerunning it is harmless.
+BACKFILL_CHANNELS = """
+INSERT OR REPLACE INTO channels (channel_id, channel, guild, messages, last_message)
+SELECT c.channel_id, m.channel, m.guild, c.n, c.last
+FROM (SELECT channel_id, COUNT(*) AS n, MAX(created_at) AS last FROM messages GROUP BY channel_id) c
+JOIN messages m ON m.id = (SELECT id FROM messages WHERE channel_id = c.channel_id
+                           ORDER BY created_at DESC LIMIT 1)
+"""
+
+log = logging.getLogger(__name__)
 COLUMNS = "id, channel_id, channel, guild, author, content, attachments, created_at, edited_at"
 
 
@@ -55,6 +85,18 @@ class Store:
         self.local = threading.local()  # each reading thread's connection and deadline
         self.db = sqlite3.connect(path)  # the writer; only the event loop thread uses it
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;" + SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        log.info("Indexing channels (once; can take a minute on a large cache)")
+        started = time.monotonic()
+        self.db.execute("BEGIN")
+        self.db.execute(BACKFILL_CHANNELS)
+        self.db.execute("PRAGMA user_version = 1")
+        self.db.commit()
+        log.info("Indexed channels in %.1fs", time.monotonic() - started)
 
     def save(self, rows: list[dict]) -> None:
         """Upsert messages. Readers see them once committed (see `commit`)."""
@@ -125,6 +167,5 @@ class Store:
 
     def channels(self) -> list[dict]:
         return self._rows(
-            """SELECT channel_id, channel, guild, COUNT(*) AS messages, MAX(created_at) AS last_message
-               FROM messages GROUP BY channel_id ORDER BY last_message DESC"""
+            "SELECT channel_id, channel, guild, messages, last_message FROM channels ORDER BY last_message DESC"
         )
