@@ -5,6 +5,7 @@ import importlib
 import io
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from fastmcp.utilities.types import Image
 from mcp.types import TextContent, ToolAnnotations
 from pydantic import Field
 
-from store import Store
+from store import QueryTimeout, Store
 
 HTTP = os.environ.get("MCP_TRANSPORT", "stdio") == "http"  # stdio for local clients, http to host it
 COMMIT_SECONDS = 60  # batch writes; a crash loses at most this much of the cache
@@ -27,6 +28,7 @@ IMAGE_SIDE = 1568  # longest side Claude looks at; Discord's CDN does the resizi
 INLINE_LIMIT = 4_000_000  # bytes of a non-image file to hand to the model directly
 
 store = Store(Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data"))) / "messages.db")
+readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="db-read")  # few: the disk is the bottleneck
 client = discord.Client()
 log = logging.getLogger("discord-mcp")
 
@@ -149,7 +151,16 @@ mcp = FastMCP(
 )
 
 
-# Tools are async so every database access happens on the event loop thread.
+async def read(query, *args):
+    """Run a store read in a worker thread so the event loop (and Discord's heartbeat) keeps going."""
+    store.commit()  # let readers see messages still waiting for the periodic commit
+    try:
+        return await asyncio.get_running_loop().run_in_executor(readers, query, *args)
+    except QueryTimeout:
+        raise ToolError("That took too long. Narrow it down: rarer words, a phrase, or a channel_id.") from None
+
+
+# Writes stay on the event loop thread; reads go through `read`.
 # All of them only read Discord (the cache is ours), so clients can treat them as safe.
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 ChannelId = Annotated[str, Field(description="Channel id, from list_channels or a message's channel_id")]
@@ -160,7 +171,7 @@ async def search(query: Annotated[str, Field(description='Words to find. Also su
                  channel_id: Annotated[str | None, Field(description="Only search this channel")] = None,
                  limit: Annotated[int, Field(ge=1, le=200)] = 50) -> list[dict]:
     """Full-text search over cached messages, newest first."""
-    return store.search(query, limit, int(channel_id) if channel_id else None)
+    return await read(store.search, query, limit, int(channel_id) if channel_id else None)
 
 
 @mcp.tool(title="Recent messages", annotations=READ)
@@ -168,13 +179,13 @@ async def recent(hours: Annotated[float, Field(gt=0, le=720)] = 24,
                  limit: Annotated[int, Field(ge=1, le=500)] = 200) -> list[dict]:
     """Messages from the last N hours across every channel, newest first."""
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
-    return store.recent(since.isoformat(), limit)
+    return await read(store.recent, since.isoformat(), limit)
 
 
 @mcp.tool(title="List channels", annotations=READ)
 async def list_channels() -> list[dict]:
     """Every cached DM, group chat and server channel, most recently active first."""
-    return store.channels()
+    return await read(store.channels)
 
 
 @mcp.tool(title="Read a conversation", annotations=READ)
@@ -184,13 +195,13 @@ async def conversation(channel_id: ChannelId,
     """Messages in one channel, oldest to newest, ending before an ISO timestamp (default: now).
     Reads the cache; only asks Discord for older history when the cache runs out, and caches it."""
     cid = int(channel_id)
-    rows = store.conversation(cid, before, limit)
+    rows = await read(store.conversation, cid, before, limit)
     if len(rows) < limit:
         channel = client.get_channel(cid) or await client.fetch_channel(cid)
         start = rows[0]["created_at"] if rows else before
         older = channel.history(limit=limit - len(rows), before=datetime.fromisoformat(start) if start else None)
         store.save([to_row(m) async for m in older])
-        rows = store.conversation(cid, before, limit)
+        rows = await read(store.conversation, cid, before, limit)
     return rows
 
 

@@ -1,9 +1,13 @@
 """SQLite message cache with full-text search.
 
-Writes are committed in batches (see `commit`) to spare SD cards and other flash storage.
+Writes go through one connection on the event loop thread and are committed in batches (see `commit`)
+to spare SD cards and other flash storage. Reads use read-only connections, one per worker thread, so a
+slow query never stalls the event loop, and give up after `read_timeout` seconds.
 """
 
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 SCHEMA = """
@@ -39,15 +43,21 @@ END;
 COLUMNS = "id, channel_id, channel, guild, author, content, attachments, created_at, edited_at"
 
 
+class QueryTimeout(Exception):
+    """A read ran past `Store.read_timeout` and was interrupted."""
+
+
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, read_timeout: float = 20):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + SCHEMA)
+        self.uri = path.resolve().as_uri() + "?mode=ro"
+        self.read_timeout = read_timeout
+        self.local = threading.local()  # each reading thread's connection and deadline
+        self.db = sqlite3.connect(path)  # the writer; only the event loop thread uses it
+        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;" + SCHEMA)
 
     def save(self, rows: list[dict]) -> None:
-        """Upsert messages. Not committed until `commit`; this connection already sees them."""
+        """Upsert messages. Readers see them once committed (see `commit`)."""
         self.db.executemany(
             f"""INSERT INTO messages ({COLUMNS})
                 VALUES (:id, :channel_id, :channel, :guild, :author, :content,
@@ -60,12 +70,31 @@ class Store:
         )
 
     def commit(self) -> None:
-        self.db.commit()
+        if self.db.in_transaction:
+            self.db.commit()
+
+    def _reader(self) -> sqlite3.Connection:
+        db = getattr(self.local, "db", None)
+        if db is None:
+            db = self.local.db = sqlite3.connect(self.uri, uri=True)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
+            # SQLite calls this every few thousand steps; a true return aborts the query.
+            db.set_progress_handler(lambda: time.monotonic() > self.local.deadline, 10_000)
+        return db
 
     def _rows(self, sql: str, *args) -> list[dict]:
+        """Run a read on this thread's connection. Call from a worker thread, never the event loop."""
+        db = self._reader()
+        self.local.deadline = time.monotonic() + self.read_timeout
+        try:
+            rows = db.execute(sql, args).fetchall()
+        except sqlite3.OperationalError as e:
+            if time.monotonic() > self.local.deadline:
+                raise QueryTimeout from e
+            raise
         # Ids as strings, like Discord's API: they overflow JSON clients' 53-bit numbers.
-        return [{k: str(v) if k in ("id", "channel_id") else v for k, v in dict(r).items()}
-                for r in self.db.execute(sql, args)]
+        return [{k: str(v) if k in ("id", "channel_id") else v for k, v in dict(r).items()} for r in rows]
 
     def search(self, query: str, limit: int, channel_id: int | None = None) -> list[dict]:
         cols = ", ".join("m." + c for c in COLUMNS.split(", "))
