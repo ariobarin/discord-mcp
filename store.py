@@ -139,10 +139,12 @@ class Store:
         return [{k: str(v) if k in ("id", "channel_id") else v for k, v in dict(r).items()} for r in rows]
 
     def search(self, query: str, limit: int, channel_id: int | None = None) -> list[dict]:
+        # Message ids are Discord snowflakes, so newest first is highest rowid first. FTS5 walks its
+        # index in that order and stops at the limit, instead of sorting every match by created_at.
         cols = ", ".join("m." + c for c in COLUMNS.split(", "))
         sql = f"""SELECT {cols} FROM messages_fts f JOIN messages m ON m.id = f.rowid
                   WHERE messages_fts MATCH ? AND (? IS NULL OR m.channel_id = ?)
-                  ORDER BY m.created_at DESC LIMIT ?"""
+                  ORDER BY f.rowid DESC LIMIT ?"""
         try:
             return self._rows(sql, query, channel_id, channel_id, limit)
         except sqlite3.OperationalError:
